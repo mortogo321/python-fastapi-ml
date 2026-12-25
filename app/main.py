@@ -1,142 +1,90 @@
-from collections.abc import AsyncGenerator
+import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from app.api.v1.endpoints import router as api_router
-from app.api.v1.schemas import HealthCheck
-from app.core.config import get_settings
-from app.core.logging_config import logger
+from app import __version__
+from app.api.v1.endpoints import health_check, router
+from app.core.config import settings
+from app.db.base import engine
+from app.db.init_db import init_db
 from app.middleware.error_handler import ErrorHandlerMiddleware
 from app.middleware.rate_limiter import RateLimiterMiddleware
 from app.middleware.request_logger import RequestLoggerMiddleware
+from app.services.llm_service import LLMError
 
-settings = get_settings()
+# Uvicorn sets up only its own loggers
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.getLogger("app").setLevel(settings.LOG_LEVEL)
+if settings.LOG_LEVEL == "DEBUG":
+    # SQLAlchemy logs each statement at this level
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO)
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Lifespan context manager for startup and shutdown events."""
-    logger.info("Starting %s v%s", settings.APP_NAME, settings.APP_VERSION)
-    logger.info("Environment: %s", settings.ENVIRONMENT)
-
-    # Database is initialized via `make init-db` / `python -m app.db.init_db`.
-    # Never fail startup when the DB is not reachable (orchestrators retry).
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    await init_db()
     yield
+    await engine.dispose()
 
-    logger.info("Shutting down application")
 
-
-# Create FastAPI application with enhanced OpenAPI documentation
 app = FastAPI(
     title=settings.APP_NAME,
-    version=settings.APP_VERSION,
-    description="""
-    ## FastAPI ML Demo with Local LLM and Vector Database
-
-    This API provides:
-
-    * **Local LLM Integration**: Generate text using Ollama
-    * **Vector Search**: Store and search documents using semantic similarity
-    * **PostgreSQL + pgvector**: Efficient vector storage and retrieval
-    * **Automatic Embeddings**: Generate embeddings for documents automatically
-
-    ### Features
-
-    - Local LLM text generation
-    - Semantic document search
-    - Document management with CRUD operations
-    - Vector embeddings storage
-    - Health check endpoints
-    """,
-    summary="FastAPI ML Demo API",
-    contact={
-        "name": "API Support",
-        "url": "https://github.com/mortogo321/python-fastapi-ml",
-    },
-    license_info={
-        "name": "MIT License",
-        "url": "https://opensource.org/licenses/MIT",
-    },
+    version=__version__,
+    description=(
+        "Stores documents, finds them by meaning with PostgreSQL and pgvector, "
+        "and generates text with a local language model in Ollama."
+    ),
+    license_info={"name": "MIT License", "identifier": "MIT"},
     openapi_tags=[
-        {
-            "name": "Health",
-            "description": "Health check endpoints for monitoring service status",
-        },
-        {
-            "name": "LLM",
-            "description": "Local LLM operations using Ollama for text generation",
-        },
-        {
-            "name": "Documents",
-            "description": "Document management with vector embeddings and semantic search",
-        },
+        {"name": "Health", "description": "Whether the API and Ollama are running"},
+        {"name": "LLM", "description": "Text from the local language model"},
+        {"name": "Documents", "description": "Documents and the search by meaning"},
     ],
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
 )
 
-# NOTE: wildcard origins cannot be combined with credentials — keep
-# allow_credentials=False while allowing all origins for local demo use.
-# Set explicit origins via reverse proxy in production.
-_cors_origins = settings.CORS_ORIGINS
-_cors_credentials = True
-if "*" in _cors_origins:
-    _cors_credentials = False
+# The last one added runs first, so every response is logged and has the CORS headers
+app.add_middleware(ErrorHandlerMiddleware)
+app.add_middleware(RateLimiterMiddleware)
+app.add_middleware(RequestLoggerMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_credentials=_cors_credentials,
+    allow_origins=settings.CORS_ORIGINS,
+    # Together with "*", this would let every website send requests with the user's cookies
+    allow_credentials="*" not in settings.CORS_ORIGINS,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
-app.add_middleware(RequestLoggerMiddleware)
-app.add_middleware(ErrorHandlerMiddleware)
-# Rate limit is enforced from settings at request time via app.state;
-# default 60/min keeps the middleware stateless at import time.
-app.add_middleware(RateLimiterMiddleware, requests_per_minute=settings.RATE_LIMIT_PER_MINUTE)
 
-# Include API routes
-app.include_router(api_router, prefix="/api/v1")
+app.include_router(router, prefix="/api/v1")
+# The same check at an address without a version, for Docker and other probes
+app.get("/api/health", tags=["Health"])(health_check)
 
 
-@app.get("/api/health", response_model=HealthCheck, tags=["Health"])
-async def api_health() -> HealthCheck:
-    """Top-level health alias (without version prefix, for Docker/CI probes)."""
-    return HealthCheck(
-        status="healthy",
-        environment=settings.ENVIRONMENT,
-        version=settings.APP_VERSION,
-    )
+@app.exception_handler(LLMError)
+async def llm_error(request: Request, error: LLMError) -> JSONResponse:
+    logger.error("Ollama request failed on %s: %s", request.url.path, error)
+    return JSONResponse({"detail": "The language model did not answer."}, status_code=502)
 
 
 @app.get("/", tags=["Root"])
 async def root() -> dict[str, object]:
-    """Root endpoint with API information and documentation links."""
+    """Show where the documentation and the health check are."""
     return {
         "name": settings.APP_NAME,
-        "version": settings.APP_VERSION,
+        "version": __version__,
         "environment": settings.ENVIRONMENT,
         "documentation": {
-            "swagger_ui": "/docs",
-            "redoc": "/redoc",
-            "openapi_json": "/openapi.json",
+            "swagger_ui": app.docs_url,
+            "redoc": app.redoc_url,
+            "openapi_json": app.openapi_url,
         },
         "health": "/api/v1/health",
         "api_version": "v1",
     }
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(
-        "app.main:app",
-        host=settings.HOST,
-        port=settings.PORT,
-        reload=settings.DEBUG,
-        log_level=settings.LOG_LEVEL.lower(),
-    )

@@ -6,70 +6,90 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint:
-    runs-on: ubuntu-24.04
+    name: Lint
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-          cache: pip
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - name: Install lint deps
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+      - name: Install the dependencies
+        run: make setup
 
-      - name: Ruff lint
-        run: ruff check .
-
-      - name: Ruff format check
-        run: ruff format --check .
-
-      - name: Mypy strict
-        run: mypy app
+      - name: Check Ruff, formatting and types
+        run: make lint
 
   test:
-    runs-on: ubuntu-24.04
-    needs: lint
+    name: Test
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-          cache: pip
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - name: Install dependencies
+      - name: Install the dependencies
+        run: make setup
+
+      - name: Start PostgreSQL and run the tests
+        run: make test
+
+  build:
+    name: Build and start
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      # Waits for the health checks, so an image that builds but cannot start fails here.
+      # Ollama is left out: its image has 3.5 GB, and only the text generation needs it.
+      - name: Build the image and start the API with PostgreSQL
+        run: docker compose up --build --wait api
+
+      - name: Add the sample documents
+        run: make seed
+
+      - name: Search them by meaning with the real embedding model
+        run: make smoke
+
+      - name: Check that new containers still have the documents
         run: |
-          python -m pip install --upgrade pip
-          pip install fastapi "uvicorn[standard]" pydantic pydantic-settings sqlalchemy asyncpg pgvector numpy ollama httpx tenacity python-dotenv pytest pytest-asyncio
-          pip install -r requirements-dev.txt
+          make down
+          docker compose up --wait api
+          curl -fsS http://localhost:8000/api/v1/documents | jq -e 'length == 5'
 
-      - name: Run tests
-        run: pytest -q
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs
 
-  docker:
-    runs-on: ubuntu-24.04
-    needs: test
+  deploy:
+    name: Deploy (placeholder)
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: github.event_name == 'push'
+    # The variables and secrets of the GitHub repository. One that is not set is empty here, and
+    # docker-compose.yml then uses its default. The build job does without them, because it adds
+    # sample documents to the database.
+    env:
+      ENVIRONMENT: ${{ vars.ENVIRONMENT }}
+      LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+      POSTGRES_SERVER: ${{ vars.POSTGRES_SERVER }}
+      POSTGRES_USER: ${{ vars.POSTGRES_USER }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      POSTGRES_DB: ${{ vars.POSTGRES_DB }}
+      OLLAMA_HOST: ${{ vars.OLLAMA_HOST }}
+      OLLAMA_MODEL: ${{ vars.OLLAMA_MODEL }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      - name: Show the settings that a deployment would use
+        run: docker compose config api
 
-      - name: Build API image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: false
-          tags: python-fastapi-ml:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Mark where a deployment would run
+        run: echo "No infrastructure is attached to this repository, so there is nothing to deploy."

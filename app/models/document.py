@@ -1,63 +1,38 @@
 from datetime import UTC, datetime
-from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import DateTime, Integer, String, Text
+from sqlalchemy import DateTime, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.config import get_settings
+from app.core.config import settings
 from app.db.base import Base
-
-settings = get_settings()
 
 
 class Document(Base):
-    """Document model with vector embeddings.
-
-    ``metadata`` is reserved on SQLAlchemy Declarative, so the mapped
-    attribute is ``doc_metadata`` while the DB column stays ``metadata``.
-    A ``metadata`` property alias is attached after class creation
-    (assigning it inside the class body would trip SQLAlchemy's
-    reserved-name check during mapper configuration).
-    """
+    """A document, and the vector that stands for its meaning."""
 
     __tablename__ = "documents"
+    __table_args__ = (
+        Index(
+            "ix_documents_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
+    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    title: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[Any | None] = mapped_column(Vector(settings.VECTOR_DIMENSION), nullable=True)
-    doc_metadata: Mapped[str | None] = mapped_column("metadata", Text, nullable=True)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(255))
+    content: Mapped[str] = mapped_column(Text)
+    # Deferred, because only the search needs it, and that runs inside the database
+    embedding: Mapped[list[float]] = mapped_column(Vector(settings.VECTOR_DIMENSION), deferred=True)
+    # SQLAlchemy reserves the name "metadata", so only the column has it
+    doc_metadata: Mapped[str | None] = mapped_column("metadata", Text)
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(UTC),
-        nullable=False,
+        DateTime(timezone=True), default=lambda: datetime.now(UTC)
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
-        nullable=False,
     )
-
-    def __init__(self, **kwargs: Any) -> None:
-        # Accept ``metadata=`` for backwards compatibility.
-        if "metadata" in kwargs:
-            kwargs["doc_metadata"] = kwargs.pop("metadata")
-        super().__init__(**kwargs)
-
-    def __repr__(self) -> str:
-        return f"<Document(id={self.id}, title='{self.title}')>"
-
-
-def _get_metadata(self: Document) -> str | None:
-    return self.doc_metadata
-
-
-def _set_metadata(self: Document, value: str | None) -> None:
-    self.doc_metadata = value
-
-
-# Backwards-compatible alias (attached post-creation to avoid the
-# Declarative reserved-name scan).
-Document.metadata = property(_get_metadata, _set_metadata)  # type: ignore[assignment]

@@ -1,74 +1,50 @@
-from typing import Any
+import asyncio
+import logging
+import threading
+from typing import TYPE_CHECKING
 
-import numpy as np
+from app.core.config import settings
 
-from app.core.config import get_settings
-from app.core.logging_config import logger
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingService:
-    """Service for generating embeddings using sentence-transformers.
+    """Turns text into vectors with a sentence-transformers model.
 
-    The heavy model is loaded lazily on first use so importing this
-    module (e.g. in CI without torch weights cached) never has side effects.
+    The model loads with the first text, because that takes several seconds.
     """
 
-    def __init__(self, model_name: str | None = None) -> None:
-        settings = get_settings()
-        self.model_name = model_name or settings.EMBEDDING_MODEL
-        self.model: Any = None
+    def __init__(self) -> None:
+        self.model: SentenceTransformer | None = None
+        # One text at a time: the model must load only once, and it already uses all processor cores
+        self._lock = threading.Lock()
 
-    def _ensure_model(self) -> Any:
-        if self.model is None:
-            try:
+    async def embed_document(self, text: str) -> list[float]:
+        return await asyncio.to_thread(self._embed, text, is_query=False)
+
+    async def embed_query(self, text: str) -> list[float]:
+        return await asyncio.to_thread(self._embed, text, is_query=True)
+
+    def _embed(self, text: str, is_query: bool) -> list[float]:
+        with self._lock:
+            if self.model is None:
+                name = settings.EMBEDDING_MODEL
+                logger.info("Loading the embedding model %s", name)
                 from sentence_transformers import SentenceTransformer
 
-                self.model = SentenceTransformer(self.model_name)
-                logger.info(f"Loaded embedding model: {self.model_name}")
-            except Exception as e:
-                logger.error(f"Error loading embedding model: {e}")
-                raise
-        return self.model
-
-    def generate_embedding(self, text: str) -> list[float]:
-        """Generate embedding for a single text."""
-        try:
-            model = self._ensure_model()
-            embedding = model.encode(text, convert_to_numpy=True)
-            result: list[float] = embedding.tolist()
-            return result
-        except Exception as e:
-            logger.error("Error generating embedding: %s", e)
-            raise
-
-    def generate_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
-        """Generate embeddings for multiple texts."""
-        try:
-            model = self._ensure_model()
-            embeddings = model.encode(texts, convert_to_numpy=True)
-            result: list[list[float]] = embeddings.tolist()
-            return result
-        except Exception as e:
-            logger.error("Error generating batch embeddings: %s", e)
-            raise
-
-    def calculate_similarity(self, embedding1: list[float], embedding2: list[float]) -> float:
-        """Calculate cosine similarity between two embeddings."""
-        try:
-            vec1 = np.array(embedding1)
-            vec2 = np.array(embedding2)
-
-            dot_product = float(np.dot(vec1, vec2))
-            norm1 = float(np.linalg.norm(vec1))
-            norm2 = float(np.linalg.norm(vec2))
-            if norm1 == 0 or norm2 == 0:
-                return 0.0
-
-            return float(dot_product / (norm1 * norm2))
-        except Exception as e:
-            logger.error("Error calculating similarity: %s", e)
-            raise
+                try:
+                    # Without this option, every start asks Hugging Face for a newer version. When
+                    # there is no internet, that takes more than a minute.
+                    self.model = SentenceTransformer(name, local_files_only=True)
+                except OSError:
+                    logger.info("The model is not on this computer, so it is downloaded")
+                    self.model = SentenceTransformer(name)
+            encode = self.model.encode_query if is_query else self.model.encode_document
+            vector: list[float] = encode(text).tolist()
+            return vector
 
 
-# Singleton instance — cheap to construct (no model loaded until first use).
 embedding_service = EmbeddingService()
