@@ -88,8 +88,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Show the settings that a deployment would use
-        run: docker compose config api
+      # Without --quiet, this prints the secrets with each $ doubled, and GitHub does not hide those
+      - name: Check docker-compose.yml with the settings of a deployment
+        run: docker compose config --quiet
 
       - name: Mark where a deployment would run
         run: echo "No infrastructure is attached to this repository, so there is nothing to deploy."
