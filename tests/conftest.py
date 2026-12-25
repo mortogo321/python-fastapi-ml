@@ -1,142 +1,92 @@
-"""Shared fixtures: stub heavy deps, mock DB/services, test client."""
-
+import asyncio
+import os
 import sys
-import types
-from datetime import UTC, datetime
-from typing import Any
-from unittest.mock import AsyncMock
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
+import uvicorn
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import delete, text
+from sqlalchemy.ext.asyncio import create_async_engine
+
+# The app reads its settings when it is imported. These win over the ones in a .env file.
+os.environ |= {
+    "POSTGRES_DB": "fastapi_ml_test",
+    "OLLAMA_MODEL": "llama3.2",
+    "VECTOR_DIMENSION": "384",
+    "RATE_LIMIT_PER_MINUTE": "1000",
+    "CORS_ORIGINS": "https://example.com, https://example.org",
+    "LOG_LEVEL": "INFO",
+}
+
+from app.core.config import settings
+from app.db.base import engine
+from app.main import app
+from app.models.document import Document
+from app.services.embedding_service import embedding_service
+from app.services.llm_service import LLMService, llm_service
+from tests import fake_ollama, fake_sentence_transformers
 
 
-def _ensure_sentence_transformers_stub() -> None:
-    if "sentence_transformers" not in sys.modules:
-        try:
-            import sentence_transformers  # noqa: F401
-        except Exception:
-            stub = types.ModuleType("sentence_transformers")
-
-            class _SentenceTransformer:
-                def __init__(self, *args: Any, **kwargs: Any) -> None:
-                    raise RuntimeError("sentence-transformers not installed in test env")
-
-                def encode(self, *args: Any, **kwargs: Any) -> Any:
-                    raise RuntimeError("sentence-transformers not installed in test env")
-
-            stub.SentenceTransformer = _SentenceTransformer  # type: ignore[attr-defined]
-            sys.modules["sentence_transformers"] = stub
-
-
-_ensure_sentence_transformers_stub()
-
-from app.db.base import get_db  # noqa: E402
-from app.main import app  # noqa: E402
+@contextmanager
+def serve(app: FastAPI) -> Iterator[str]:
+    """Run an app on a free port and give its URL."""
+    server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run)
+    thread.start()
+    try:
+        while not server.started:
+            assert thread.is_alive(), "The server did not start"
+            time.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join()
 
 
-class FakeDocument:
-    def __init__(
-        self,
-        doc_id: int = 1,
-        title: str = "Test Doc",
-        content: str = "Test content",
-        metadata: Any = "category: test",
-    ) -> None:
-        self.id = doc_id
-        self.title = title
-        self.content = content
-        self.metadata = metadata
-        self.doc_metadata = metadata
-        now = datetime.now(UTC)
-        self.created_at = now
-        self.updated_at = now
+@pytest.fixture(scope="session")
+def ollama_url() -> Iterator[str]:
+    with serve(fake_ollama.app) as url:
+        yield url
 
 
-class FakeSession:
-    pass
-
-
-@pytest.fixture()
-def fake_doc() -> FakeDocument:
-    return FakeDocument()
-
-
-@pytest.fixture()
-def client() -> TestClient:
-    async def _override_get_db() -> Any:
-        yield FakeSession()
-
-    app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as c:
-        yield c
-    app.dependency_overrides.clear()
-
-
-@pytest.fixture()
-def mock_embeddings(monkeypatch: pytest.MonkeyPatch) -> Any:
-    from app.services import document_service as ds_mod
-    from app.services import embedding_service as es_mod
-
-    async def _noop(*args: Any, **kwargs: Any) -> Any:
-        return None
-
-    monkeypatch.setattr(
-        es_mod.embedding_service, "generate_embedding", lambda text: [0.1, 0.2, 0.3]
+async def create_database() -> None:
+    """Create a database for the tests only, so that they never touch your documents."""
+    server = create_async_engine(
+        settings.database_url.set(database="postgres"), isolation_level="AUTOCOMMIT"
     )
-    monkeypatch.setattr(
-        es_mod.embedding_service,
-        "generate_embeddings_batch",
-        lambda texts: [[0.1] * 3 for _ in texts],
-    )
-    monkeypatch.setattr(
-        ds_mod.document_service,
-        "create_document",
-        AsyncMock(return_value=FakeDocument()),
-    )
-    monkeypatch.setattr(
-        ds_mod.document_service,
-        "get_document",
-        AsyncMock(return_value=FakeDocument()),
-    )
-    monkeypatch.setattr(
-        ds_mod.document_service,
-        "list_documents",
-        AsyncMock(return_value=[FakeDocument(), FakeDocument(doc_id=2, title="Second")]),
-    )
-    monkeypatch.setattr(
-        ds_mod.document_service,
-        "search_similar_documents",
-        AsyncMock(
-            return_value=[
-                {
-                    "id": 1,
-                    "title": "Test Doc",
-                    "content": "Test content",
-                    "metadata": "category: test",
-                    "similarity": 0.95,
-                }
-            ]
-        ),
-    )
-    monkeypatch.setattr(ds_mod.document_service, "delete_document", AsyncMock(return_value=True))
-    return ds_mod.document_service
+    async with server.connect() as connection:
+        query = text("SELECT 1 FROM pg_database WHERE datname = :name")
+        if not await connection.scalar(query, {"name": settings.POSTGRES_DB}):
+            await connection.execute(text(f"CREATE DATABASE {settings.POSTGRES_DB}"))
+    await server.dispose()
 
 
-@pytest.fixture()
-def mock_llm(monkeypatch: pytest.MonkeyPatch) -> Any:
-    from app.services import llm_service as llm_mod
+@pytest.fixture(scope="session")
+def database() -> None:
+    asyncio.run(create_database())
 
-    monkeypatch.setattr(llm_mod.llm_service, "generate", AsyncMock(return_value="mocked response"))
-    monkeypatch.setattr(
-        llm_mod.llm_service,
-        "check_health",
-        AsyncMock(
-            return_value={
-                "status": "healthy",
-                "host": "http://localhost:11434",
-                "model": "llama3.2",
-                "available_models": ["llama3.2"],
-            }
-        ),
-    )
-    return llm_mod.llm_service
+
+async def delete_documents() -> None:
+    async with engine.begin() as connection:
+        await connection.execute(delete(Document))
+
+
+@pytest.fixture
+def client(
+    database: None, ollama_url: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[TestClient]:
+    """Start the app without documents, and with stand-ins for both models."""
+    monkeypatch.setattr(settings, "OLLAMA_HOST", ollama_url)
+    monkeypatch.setattr(llm_service, "client", LLMService().client)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_sentence_transformers)
+    monkeypatch.setattr(embedding_service, "model", None)
+    with TestClient(app, headers={"Origin": "https://example.com"}) as client:
+        assert client.portal
+        client.portal.call(delete_documents)
+        yield client

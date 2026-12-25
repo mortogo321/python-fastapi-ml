@@ -1,24 +1,13 @@
 from sqlalchemy import text
 
-from app.core.logging_config import logger
-from app.db.base import Base, engine
+from app.db.base import engine
+from app.models.document import Document
 
 
-def init_db() -> None:
-    """Initialize database with pgvector extension and create tables."""
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            conn.commit()
-            logger.info("pgvector extension enabled")
-
-        Base.metadata.create_all(bind=engine)
-        logger.info("Database tables created successfully")
-
-    except Exception as e:
-        logger.error("Error initializing database: %s", e)
-        raise
-
-
-if __name__ == "__main__":
-    init_db()
+async def init_db() -> None:
+    """Create the pgvector extension and the tables that do not exist yet."""
+    async with engine.begin() as connection:
+        # Several server processes can start at once. The lock lets one after the other do this.
+        await connection.execute(text("SELECT pg_advisory_xact_lock(1)"))
+        await connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        await connection.run_sync(Document.metadata.create_all)

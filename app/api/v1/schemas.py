@@ -2,8 +2,12 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.config import settings
 
-# Health check
+# PostgreSQL cannot store the character U+0000
+WITHOUT_NUL = r"^[^\x00]*$"
+
+
 class HealthCheck(BaseModel):
     status: str
     environment: str
@@ -12,23 +16,20 @@ class HealthCheck(BaseModel):
 
 class OllamaHealthCheck(BaseModel):
     status: str
-    host: str
-    model: str | None = None
-    available_models: list[str] | None = None
-    error: str | None = None
+    model: str
+    available_models: list[str]
 
 
-# LLM
 class LLMRequest(BaseModel):
-    prompt: str = Field(
-        ..., min_length=1, max_length=10000, description="The prompt to send to the LLM"
-    )
+    prompt: str = Field(min_length=1, max_length=settings.MAX_PROMPT_CHARS)
     system_prompt: str | None = Field(
-        default=None, max_length=5000, description="System prompt for context"
+        default=None, max_length=5000, description="Tells the model how to behave"
     )
-    temperature: float = Field(0.7, ge=0.0, le=2.0, description="Temperature for generation")
+    temperature: float = Field(
+        default=0.7, ge=0, le=2, description="Higher values give more varied answers"
+    )
     max_tokens: int | None = Field(
-        default=None, ge=1, le=4096, description="Maximum tokens to generate"
+        default=None, ge=1, le=4096, description="Cuts the answer off after this many tokens"
     )
 
 
@@ -37,11 +38,12 @@ class LLMResponse(BaseModel):
     model: str
 
 
-# Documents
 class DocumentCreate(BaseModel):
-    title: str = Field(..., min_length=1, max_length=255)
-    content: str = Field(..., min_length=1, max_length=50000)
-    metadata: str | None = Field(default=None, max_length=5000)
+    title: str = Field(min_length=1, max_length=255, pattern=WITHOUT_NUL)
+    content: str = Field(min_length=1, max_length=settings.MAX_CONTENT_CHARS, pattern=WITHOUT_NUL)
+    metadata: str | None = Field(
+        default=None, max_length=5000, pattern=WITHOUT_NUL, description="Free text, not searched"
+    )
 
 
 class DocumentResponse(BaseModel):
@@ -50,22 +52,22 @@ class DocumentResponse(BaseModel):
     id: int
     title: str
     content: str
-    metadata: str | None = None
+    metadata: str | None = Field(validation_alias="doc_metadata")
     created_at: datetime
     updated_at: datetime
 
 
 class DocumentSearchRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=10000, description="Search query")
-    limit: int = Field(5, ge=1, le=50, description="Number of results to return")
+    query: str = Field(min_length=1, max_length=10000)
+    limit: int = Field(default=5, ge=1, le=50, description="Largest number of results")
 
 
 class DocumentSearchResult(BaseModel):
     id: int
     title: str
     content: str
-    metadata: str | None = None
-    similarity: float
+    metadata: str | None
+    similarity: float = Field(description="Cosine similarity: 1 means the same direction")
 
 
 class DocumentSearchResponse(BaseModel):

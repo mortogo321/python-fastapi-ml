@@ -1,31 +1,32 @@
-.PHONY: lint test typecheck check build up down
+.PHONY: setup lint test api up down seed smoke
+
+setup:
+	uv sync --locked
 
 lint:
-	ruff check .
-	ruff format --check .
+	uv run ruff check .
+	uv run ruff format --check .
+	uv run mypy .
 
+# The tests use a database of their own
 test:
-	pytest -q
+	docker compose up --wait postgres
+	uv run pytest
 
-typecheck:
-	mypy app
-
-check: lint typecheck test
-
-build:
-	docker build -t python-fastapi-ml .
+api:
+	docker compose up --wait postgres
+	uv run uvicorn app.main:app --reload --reload-dir app --no-access-log
 
 up:
-	docker compose -f docker/docker-compose.yml -f docker/docker-compose.dev.yml --profile development up --build
-
-prod:
-	docker compose -f docker/docker-compose.yml -f docker/docker-compose.prod.yml --profile production up --build -d
+	docker compose up --build --wait
+	docker compose exec ollama sh -c 'ollama pull "$$OLLAMA_MODEL"'
 
 down:
-	docker compose -f docker/docker-compose.yml --profile development --profile production down
+	docker compose down
 
-setup-ollama:
-	docker compose -f docker/docker-compose.yml exec ollama ollama pull llama3.2
+seed:
+	docker compose exec api python -m app.db.seed
 
-init-db:
-	docker compose -f docker/docker-compose.yml --profile development exec api-dev python -m app.db.init_db
+# Needs a running stack with the sample documents: make up seed
+smoke:
+	uv run pytest tests/smoke.py
